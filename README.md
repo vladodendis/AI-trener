@@ -40,6 +40,13 @@ Záloha: `docker compose exec db pg_dump -U postgres trener > zaloha.sql`
 - Meno a e-mail z profilu sa do AI neposielajú. Texty správ, zdravotné obmedzenia, hmotnosť a strava áno.
 - Bolesť, zranenia a podobné správy AI nerieši, dostane ich tréner.
 
+## Budík a potvrdenie tréningu
+
+- Klient si pri tréningu nastaví čas. Upozornenie príde do appky a po zapnutí aj na zamknutú obrazovku. Na iPhone treba appku najprv pridať na plochu.
+- Tréner môže klientovi zapnúť potvrdenie fotkou. Platí až po súhlase klienta: bez fotky do 60 minút sa zapíše pokuta 10 €, ktorú tréner označí ako zaplatenú alebo odpustí. Pri zdravotnom probléme sa nezapíše.
+- Fotky z tréningu vidí iba tréner a klient, po 30 dňoch sa vymažú.
+- Kľúče na upozornenia si appka vytvorí sama. Keď server na bezplatnom pláne spí, budík nezazvoní.
+
 ## Čo v tejto verzii nie je
 
-Platby v aplikácii, odosielanie e-mailov (odkazy a ponuky sa kopírujú), upozornenia na zamknutú obrazovku telefónu, aplikácie v App Store a Google Play, napojenie hodiniek.
+Platby v aplikácii (pokuty, podiel z tržieb a poplatky sa len evidujú), odosielanie e-mailov (odkazy a ponuky sa kopírujú), aplikácie v App Store a Google Play, napojenie hodiniek.

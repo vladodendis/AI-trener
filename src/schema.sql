@@ -54,3 +54,26 @@ create index if not exists posts_trainer on posts(trainer_id,at);
 create table if not exists notes(id bigserial primary key, client_id uuid not null references clients on delete cascade, key text, t text not null, tab text not null, at timestamptz not null default now(), read_at timestamptz);
 create unique index if not exists notes_key on notes(client_id,key) where key is not null;
 create index if not exists notes_client on notes(client_id,id);
+alter table trainers drop constraint if exists trainers_billing_check;
+alter table trainers add constraint trainers_billing_check check(billing in('monthly','lifetime','client','share'));
+alter table trainers add column if not exists share_pct numeric(5,2) not null default 0;
+alter table trainers add column if not exists activities jsonb;
+alter table clients add column if not exists checkin boolean not null default false;
+alter table clients add column if not exists checkin_ok timestamptz;
+alter table moves add column if not exists kind text not null default 'move';
+alter table notes add column if not exists pushed_at timestamptz;
+create table if not exists kv(k text primary key, v jsonb not null);
+create table if not exists media(id uuid primary key default gen_random_uuid(), trainer_id uuid not null references trainers on delete cascade,
+  client_id uuid references clients on delete cascade, type text not null, data bytea not null, at timestamptz not null default now());
+create table if not exists exercises(id uuid primary key default gen_random_uuid(), trainer_id uuid not null references trainers on delete cascade,
+  n text not null, body text not null default '', video text not null default '', media_id uuid references media on delete set null);
+create unique index if not exists exercises_name on exercises(trainer_id,lower(n));
+create table if not exists challenges(id uuid primary key default gen_random_uuid(), trainer_id uuid not null references trainers on delete cascade,
+  title text not null, body text not null default '', days int not null check(days in(30,60,90)), at timestamptz not null default now());
+create index if not exists challenges_trainer on challenges(trainer_id);
+create table if not exists joins(challenge_id uuid references challenges on delete cascade, client_id uuid references clients on delete cascade, start date not null, primary key(challenge_id,client_id));
+create table if not exists ticks(challenge_id uuid, client_id uuid, day date, primary key(challenge_id,client_id,day), foreign key(challenge_id,client_id) references joins on delete cascade);
+create table if not exists checkins(client_id uuid references clients on delete cascade, day date, status text not null check(status in('ok','excused','missed')),
+  media_id uuid references media on delete set null, reason text not null default '', fee numeric(6,2) not null default 0, settled text not null default '' check(settled in('','paid','waived')),
+  at timestamptz not null default now(), primary key(client_id,day));
+create table if not exists subs(endpoint text primary key, user_id uuid not null references users on delete cascade, keys jsonb not null);

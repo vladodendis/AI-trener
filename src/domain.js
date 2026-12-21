@@ -8,10 +8,29 @@ export const weekday = day => (new Date(day + 'T12:00:00Z').getUTCDay() + 6) % 7
 export const today = () => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Bratislava' }).format(new Date());
 export const validDay = d => /^\d{4}-\d\d-\d\d$/.test(d) && !Number.isNaN(Date.parse(d)) && new Date(d).toISOString().startsWith(d);
 
+export const hour = h => (/^([01]\d|2[0-3]):[0-5]\d$/.test(h ?? '') ? h : '');
+export const FEE = 10, GRACE = 60; // pokuta v € a minúty na potvrdenie fotkou
+export const ACTIVITIES = [
+  { n: 'Otužovanie', t: 'Krátky pobyt v studenej vode alebo sprche. Mnohým pomáha cítiť sa sviežo a zmierniť svalovicu. Po silovom tréningu na objem si nechaj niekoľko hodín odstup. Začni pomaly a nikdy nie osamote vo vode. Pri chorobách srdca, vysokom tlaku alebo v tehotenstve sa najprv poraď s lekárom.' },
+  { n: 'Sauna', t: 'Teplo uvoľní svaly a pomáha oddýchnuť si. Dopĺňaj tekutiny a po alkohole do sauny nechoď. Pri chorobách srdca, nízkom tlaku alebo v tehotenstve sa najprv poraď s lekárom.' },
+  { n: 'Masáž', t: 'Krátkodobo zmierni napätie a svalovicu. Vynechaj ju pri čerstvom zranení, zápale alebo horúčke.' },
+  { n: 'Strečing', t: 'Udržiava rozsah pohybu. Dlhšie výdrže nechaj na čas po tréningu a naťahuj sa len do mierneho ťahu, nie do bolesti.' },
+];
+export const cleanActivities = a => (Array.isArray(a) ? a : []).slice(0, 15).map(x => ({ n: str(x?.n, 60) || 'Aktivita', t: str(x?.t, 800) }));
+// Podrobný dotazník. Všetko zdravotné sa spája do health, od ktorého závisí schválenie trénerom.
+export const HEALTH_Q = [['ill', 'Choroby a diagnózy'], ['meds', 'Lieky a doplnky'], ['pain', 'Zranenia, operácie a bolesti'], ['other', 'Iné ťažkosti']];
+export const MORE_Q = [['reason', 'Dôvod'], ['target', 'Cieľový stav a termín'], ['tried', 'Čo doteraz nefungovalo'], ['place', 'Kde bude cvičiť'], ['work', 'Práca a pohyb cez deň'], ['sleep', 'Spánok a stres'], ['meals', 'Koľko jedál denne'], ['like', 'Obľúbené jedlá'], ['hate', 'Čo nejedáva']];
+const joinQ = (list, i) => list.map(([k, l]) => [l, str(i?.[k], 400)]).filter(x => x[1]).map(x => x.join(': ')).join('. ');
+export const NONE = /^(nie|nič|nemám|žiadne|žiadny|ziadne|nemam|nic|-|0|x)\.?$/i;
+export function answers(i) {
+  const v = Object.fromEntries(Object.entries(i ?? {}).map(([k, x]) => [k, NONE.test(str(x, 20)) ? '' : x]));
+  return { diet: joinQ([['allergy', 'Alergie'], ['intol', 'Intolerancie'], ['diet', 'Spôsob stravovania']], v), health: joinQ(HEALTH_Q, v), more: Object.fromEntries(MORE_Q.map(([k]) => [k, str(v[k], 400)]).filter(x => x[1])) };
+}
+export const localTime = (t = new Date()) => new Intl.DateTimeFormat('sk-SK', { timeZone: 'Europe/Bratislava', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(t);
 export function cleanPlan(plan) {
   const seen = new Set();
   return (Array.isArray(plan) ? plan : []).filter(s => s && Number.isInteger(s.d) && s.d >= 0 && s.d < 7 && !seen.has(s.d) && seen.add(s.d)).map(s => ({
-    d: s.d, n: str(s.n, 60) || 'Tréning', km: num(s.km, 0, 300), min: Math.round(num(s.min, 0, 600)),
+    d: s.d, h: hour(s.h), n: str(s.n, 60) || 'Tréning', km: num(s.km, 0, 300), min: Math.round(num(s.min, 0, 600)),
     ex: (Array.isArray(s.ex) ? s.ex : []).slice(0, 15).map(e => ({ n: str(e?.n, 80) || 'Cvik', s: Math.round(num(e?.s, 1, 10)), r: Math.round(num(e?.r, 1, 300)), w: num(e?.w, 0, 500) })),
   })).sort((a, b) => a.d - b.d);
 }

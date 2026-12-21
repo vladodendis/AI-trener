@@ -6,7 +6,8 @@ import { randomBytes, createHash, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { q, one, tx } from './db.js';
-import { GOALS, EXP, str, num, cleanPlan, cleanFood, cleanPackages, macros, goalOf, videoUrl, cleanLog, isHealth, progress, revert, today, validDay, weekday } from './domain.js';
+import { GOALS, EXP, FEE, ACTIVITIES, HEALTH_Q, MORE_Q, answers, cleanActivities, hour, str, num, cleanPlan, cleanFood, cleanPackages, macros, goalOf, videoUrl, cleanLog, isHealth, progress, revert, today, validDay, weekday } from './domain.js';
+import { vapid, pushHost } from './sched.js';
 import { enqueue, note, estimate, escalate, aiReady } from './ai.js';
 
 const sc = promisify(scrypt), sha = t => createHash('sha256').update(String(t)).digest('hex'), token = () => randomBytes(32).toString('base64url');
@@ -26,6 +27,12 @@ const fail = (code, msg) => { throw Object.assign(new Error(msg), { statusCode: 
 const pass = p => (typeof p === 'string' && p.length >= 10 && p.length <= 200 ? p : fail(400, 'Heslo musí mať aspoň 10 znakov.'));
 const mail = e => { e = str(e, 200).toLowerCase(); return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e) ? e : fail(400, 'Skontrolujte e-mail.'); };
 const uuid = v => (/^[0-9a-f-]{36}$/.test(v) ? v : fail(404, 'Nenašlo sa.'));
+const image = (d, max) => { // skutočný typ sa overuje podľa obsahu, nie podľa prípony
+  const m = /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/=]+)$/.exec(d ?? ''), b = m && Buffer.from(m[2], 'base64');
+  const ok = b && (b.subarray(1, 4).toString() === 'PNG' || (b[0] === 0xff && b[1] === 0xd8) || b.subarray(8, 12).toString() === 'WEBP');
+  return ok && b.length <= max ? { type: 'image/' + m[1], b } : fail(400, 'Fotka musí byť PNG, JPG alebo WebP a primerane veľká.');
+};
+const BILL = ['monthly', 'lifetime', 'client', 'share'];
 const SERVICES = ['plan', 'food', 'chat', 'ai', 'sale'], services = s => Object.fromEntries(SERVICES.map(k => [k, !!s?.[k]]));
 const PUB = `id,slug,name,color,logo_rev,(logo is not null) has_logo,active,services`;
 const pubBrand = t => ({ slug: t.slug, name: t.name, color: t.color, logo: t.has_logo ? `/brand/${t.slug}/logo?v=${t.logo_rev}` : '' });
@@ -122,7 +129,7 @@ export async function build(opts = {}) {
         if (b.consent !== true) fail(400, 'Bez súhlasu so spracovaním zdravotných údajov nevieme pripraviť plán.');
         if (!GOALS[i.goal] || !EXP.includes(i.exp)) fail(400, 'Vyberte cieľ a skúsenosti.');
         const range = (v, a, z, n) => (Number(v) >= a && Number(v) <= z ? Number(v) : fail(400, `${n} musí byť od ${a} do ${z}.`));
-        const qq = { goal: i.goal, exp: i.exp, days: Math.round(range(i.days, 1, 7, 'Počet tréningov')), age: Math.round(range(i.age, 18, 90, 'Vek')), h: range(i.h, 130, 230, 'Výška'), kg: range(i.kg, 35, 300, 'Hmotnosť'), diet: str(i.diet, 300), health: str(i.health, 500) };
+        const an = answers(i), qq = { goal: i.goal, exp: i.exp, days: Math.round(range(i.days, 1, 7, 'Počet tréningov')), age: Math.round(range(i.age, 18, 90, 'Vek')), h: range(i.h, 130, 230, 'Výška'), kg: range(i.kg, 35, 300, 'Hmotnosť'), ...an };
         const [t] = await run('select services from trainers where id=$1', [l.trainer_id]), ai = t.services.ai && aiReady();
         const [c] = await run('insert into clients(trainer_id,user_id,name,q,ai,ask,mkt) values($1,$2,$3,$4,$5,$6,$7) returning id', [l.trainer_id, u.id, name, qq, t.services.ai, ai ? '' : 'Vyplnil(a) dotazník a čaká na plán.', !!b.mkt]);
         await run(`update leads set status='won',touched_at=now() where trainer_id=$1 and email=$2`, [l.trainer_id, mail(b.email)]);
@@ -134,16 +141,28 @@ export async function build(opts = {}) {
     await signIn(rep, r.id); return { slug: r.slug };
   });
 
+  app.get('/api/media/:id', async (req, rep) => {
+    const u = req.user; if (!u || (u.role !== 'admin' && (!u.active || u.ended_at))) fail(401, 'Prihláste sa.');
+    const m = await one(`select type,data from media where id=$1 and trainer_id=$2 and ($3='trainer' or client_id is null or client_id=$4)`, [uuid(req.params.id), u.trainer_id, u.role, u.client_id]);
+    return m ? rep.type(m.type).header('cache-control', 'private,max-age=86400').send(m.data) : fail(404, 'Nenašlo sa.');
+  });
+  app.get('/api/push', async () => ({ key: (await vapid()).publicKey }));
+  app.post('/api/push', async req => {
+    const b = req.body ?? {}; if (!req.user) fail(401, 'Prihláste sa.');
+    if (!pushHost(b.endpoint) || !/^[\w-]{60,120}=*$/.test(b.keys?.p256dh ?? '') || !/^[\w-]{16,40}=*$/.test(b.keys?.auth ?? '')) fail(400, 'Tento prehliadač upozornenia nepodporuje.');
+    await q('insert into subs values($1,$2,$3) on conflict(endpoint) do update set user_id=excluded.user_id,keys=excluded.keys', [b.endpoint, req.user.id, { p256dh: b.keys.p256dh, auth: b.keys.auth }]); return { ok: true };
+  });
+
   // --- správca platformy
   app.register(async a => {
     a.addHook('preHandler', need('admin'));
-    a.get('/trainers', async () => ({ ai: aiReady(), trainers: await q(`select t.id,t.slug,t.domain,t.name,t.color,t.services,t.billing,t.fee_eur,t.active,
-      (select count(*)::int from clients where trainer_id=t.id) clients,(select count(*)::int from ai_usage where trainer_id=t.id and at>=date_trunc('month',now())) ai_calls,
+    a.get('/trainers', async () => ({ ai: aiReady(), trainers: await q(`select t.id,t.slug,t.domain,t.name,t.color,t.services,t.billing,t.fee_eur,t.share_pct,t.active,
+      (select count(*)::int from clients where trainer_id=t.id and ended_at is null) clients,(select count(*)::int from ai_usage where trainer_id=t.id and at>=date_trunc('month',now())) ai_calls,
       exists(select 1 from users where trainer_id=t.id and role='trainer') joined from trainers t order by t.created_at desc`) }));
     a.post('/trainers', async req => {
       const b = req.body ?? {}, slug = str(b.slug, 40).toLowerCase();
       if (!/^[a-z0-9][a-z0-9-]{1,39}$/.test(slug)) fail(400, 'Adresa môže mať len malé písmená bez diakritiky, čísla a pomlčky.');
-      const t = await one('insert into trainers(slug,name,services,billing,fee_eur) values($1,$2,$3,$4,$5) on conflict do nothing returning id', [slug, str(b.name, 60) || fail(400, 'Vyplňte názov.'), services(b.services), b.billing === 'lifetime' ? 'lifetime' : 'monthly', num(b.fee_eur, 0, 99999)]);
+      const t = await one('insert into trainers(slug,name,services,billing,fee_eur,share_pct) values($1,$2,$3,$4,$5,$6) on conflict do nothing returning id', [slug, str(b.name, 60) || fail(400, 'Vyplňte názov.'), services(b.services), BILL.includes(b.billing) ? b.billing : 'monthly', num(b.fee_eur, 0, 99999), num(b.share_pct, 0, 100)]);
       if (!t) fail(409, 'Táto adresa je už obsadená.');
       return { link: await link('trainer', t.id, null, 14) };
     });
@@ -152,22 +171,25 @@ export async function build(opts = {}) {
       const domain = 'domain' in b ? str(b.domain, 200).toLowerCase() || null : t.domain;
       if (domain && !/^([a-z0-9-]+\.)+[a-z]{2,}$/.test(domain)) fail(400, 'Skontrolujte doménu, napríklad app.trener.sk.');
       if (domain && await one('select 1 from trainers where domain=$1 and id<>$2', [domain, t.id])) fail(409, 'Túto doménu už používa iný tréner.');
-      await q('update trainers set services=$2,active=$3,billing=$4,fee_eur=$5,domain=$6 where id=$1', [t.id, services(b.services ?? t.services), typeof b.active === 'boolean' ? b.active : t.active, ['monthly', 'lifetime'].includes(b.billing) ? b.billing : t.billing, 'fee_eur' in b ? num(b.fee_eur, 0, 99999) : t.fee_eur, domain]);
+      await q('update trainers set services=$2,active=$3,billing=$4,fee_eur=$5,domain=$6,share_pct=$7 where id=$1', [t.id, services(b.services ?? t.services), typeof b.active === 'boolean' ? b.active : t.active, BILL.includes(b.billing) ? b.billing : t.billing, 'fee_eur' in b ? num(b.fee_eur, 0, 99999) : t.fee_eur, domain, 'share_pct' in b ? num(b.share_pct, 0, 100) : t.share_pct]);
       return { ok: true };
     });
     a.post('/trainers/:id/link', async req => { const id = uuid(req.params.id), u = await one(`select id from users where trainer_id=$1 and role='trainer' limit 1`, [id]); return { link: await link(u ? 'reset' : 'trainer', id, u?.id ?? null, u ? 2 : 14) }; });
   }, { prefix: '/api/admin' });
 
   // --- tréner
-  const CL = `id,name,q,goal,ai,plan,food,draft,ask,hold,rev,ended_at,exists(select 1 from jobs j where j.client_id=clients.id and j.kind='plan') working`;
+  const CL = `id,name,q,goal,ai,plan,food,draft,ask,hold,rev,ended_at,checkin,checkin_ok,exists(select 1 from jobs j where j.client_id=clients.id and j.kind='plan') working`;
   const detail = async (where, args) => {
     const cs = await q(`select ${CL} from clients where ${where} order by created_at`, args), ids = cs.map(c => c.id);
     const [l, w, m, eat, mv] = await Promise.all([q(`select client_id,day,data from logs where client_id=any($1) and day>current_date-120`, [ids]), q('select client_id,day d,kg,waist from weights where client_id=any($1) order by day', [ids]), q('select distinct on(client_id) client_id,f,t,at from messages where client_id=any($1) order by client_id,id desc', [ids]),
-      q('select client_id,day,sum(k)::int k,sum(p)::int p from intake where client_id=any($1) and day>current_date-95 group by 1,2', [ids]), q('select id,client_id,day,n,min from moves where client_id=any($1) and day>current_date-95 order by day', [ids])]);
+      q('select client_id,day,sum(k)::int k,sum(p)::int p from intake where client_id=any($1) and day>current_date-95 group by 1,2', [ids]), q('select id,client_id,day,n,min,kind from moves where client_id=any($1) and day>current_date-95 order by day', [ids])]);
+    const ck = await q(`select client_id,day,status,media_id,reason,fee,settled from checkins where client_id=any($1) and day>current_date-60 order by day desc`, [ids]);
     const of = (a, c) => a.filter(x => x.client_id === c.id).map(({ client_id, ...x }) => x);
-    for (const c of cs) { c.logs = Object.fromEntries(l.filter(x => x.client_id === c.id).map(x => [x.day, x.data])); c.w = of(w, c); c.eat = Object.fromEntries(of(eat, c).map(x => [x.day, x])); c.moves = of(mv, c); c.target = goalOf(c, today()); c.last = m.find(x => x.client_id === c.id) ?? null; }
+    for (const c of cs) { c.logs = Object.fromEntries(l.filter(x => x.client_id === c.id).map(x => [x.day, x.data])); c.w = of(w, c); c.eat = Object.fromEntries(of(eat, c).map(x => [x.day, x])); c.moves = of(mv, c); c.target = goalOf(c, today()); c.checkins = of(ck, c); c.last = m.find(x => x.client_id === c.id) ?? null; }
     return cs;
   };
+  const lib = id => q('select id,n,body,video,media_id from exercises where trainer_id=$1 order by lower(n)', [id]);
+  const acts = async id => (await one('select activities from trainers where id=$1', [id])).activities ?? ACTIVITIES;
   const posts = id => q('select id,title,body,video,at from posts where trainer_id=$1 order by at desc limit 50', [id]);
   const setGoal = (id, b) => { if (b === null) return q('update clients set goal=null where id=$1', [id]); const g = macros(b); if (g.k < 1200 || g.k > 6000) fail(400, 'Denný cieľ musí byť od 1 200 do 6 000 kcal.'); return q('update clients set goal=$2 where id=$1', [id, g]); };
   const msgs = async id => (await q('select id,f,t,at from messages where client_id=$1 order by id desc limit 200', [id])).reverse();
@@ -176,13 +198,15 @@ export async function build(opts = {}) {
     const mine = async req => (await one('select id,trainer_id from clients where id=$1 and trainer_id=$2', [uuid(req.params.id), req.user.trainer_id])) ?? fail(404, 'Klient sa nenašiel.');
     a.get('/state', async req => {
       const id = req.user.trainer_id, t = await one('select rules,samples,services,tag,bio,packages from trainers where id=$1', [id]);
-      return { ...t, ai: aiReady(), clients: await detail('trainer_id=$1', [id]), posts: await posts(id), leads: await q(`select id,name,email,goal,package,status,mkt,touched_at from leads where trainer_id=$1 and status<>'won' order by touched_at desc limit 500`, [id]), events: await q('select e.id,e.client_id,e.t,e.at from events e where trainer_id=$1 order by id desc limit 12', [id]) };
+      return { ...t, ai: aiReady(), clients: await detail('trainer_id=$1', [id]), posts: await posts(id), exercises: await lib(id), activities: await acts(id), questions: [...HEALTH_Q, ...MORE_Q],
+        challenges: await q(`select h.id,h.title,h.body,h.days,coalesce((select json_agg(json_build_object('c',j.client_id,'n',(select count(*) from ticks where challenge_id=h.id and client_id=j.client_id))) from joins j where j.challenge_id=h.id),'[]') members from challenges h where trainer_id=$1 order by at desc`, [id]), leads: await q(`select id,name,email,goal,package,status,mkt,touched_at from leads where trainer_id=$1 and status<>'won' order by touched_at desc limit 500`, [id]), events: await q('select e.id,e.client_id,e.t,e.at from events e where trainer_id=$1 order by id desc limit 12', [id]) };
     });
     a.patch('/settings', async req => {
       const b = req.body ?? {}, id = req.user.trainer_id;
       if ('name' in b) await q('update trainers set name=$2 where id=$1', [id, str(b.name, 60) || fail(400, 'Vyplňte názov.')]);
       if ('color' in b) await q('update trainers set color=$2 where id=$1', [id, /^#[0-9a-f]{6}$/i.test(b.color) ? b.color : fail(400, 'Neplatná farba.')]);
       if ('packages' in b) await q('update trainers set packages=$2 where id=$1', [id, JSON.stringify(cleanPackages(b.packages))]);
+      if ('activities' in b) await q('update trainers set activities=$2 where id=$1', [id, JSON.stringify(cleanActivities(b.activities))]);
       for (const k of ['rules', 'samples', 'tag', 'bio']) if (k in b) await q(`update trainers set ${k}=$2 where id=$1`, [id, str(b[k], 6000)]);
       if ('logo' in b) {
         const m = /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/=]+)$/.exec(b.logo ?? ''), buf = m && Buffer.from(m[2], 'base64');
@@ -203,6 +227,7 @@ export async function build(opts = {}) {
     a.patch('/clients/:id', async req => {
       const c = await mine(req), b = req.body ?? {};
       if (typeof b.ai === 'boolean') await q('update clients set ai=$2 where id=$1', [c.id, b.ai]);
+      if (typeof b.checkin === 'boolean') { await q('update clients set checkin=$2,checkin_ok=null where id=$1 and checkin<>$2', [c.id, b.checkin]); if (b.checkin) await note(q, c.id, 'Tréner chce zapnúť potvrdenie tréningu fotkou. Pozri si podmienky.', 'plan'); }
       if (typeof b.ended === 'boolean') await tx(async run => {
         const [r] = await run('update clients set ended_at=case when $2 then now() end where id=$1 returning name,q,mkt,user_id', [c.id, b.ended]), [u] = await run('select email from users where id=$1', [r.user_id]);
         if (b.ended && r.mkt) await run(`insert into leads(trainer_id,name,email,goal,status,mkt,mkt_at) values($1,$2,$3,$4,'old',true,now()) on conflict(trainer_id,email) do update set status='old',touched_at=now()`, [c.trainer_id, r.name, u.email, GOALS[r.q.goal]]);
@@ -220,6 +245,27 @@ export async function build(opts = {}) {
       return { ok: true };
     });
     a.delete('/posts/:id', async req => { const id = uuid(req.params.id); await tx(async run => { const [p] = await run('delete from posts where id=$1 and trainer_id=$2 returning id', [id, req.user.trainer_id]); if (p) await run('delete from notes where key=$1', ['post:' + id]); }); return { ok: true }; });
+    a.post('/exercises', async req => {
+      const b = req.body ?? {}, t = req.user.trainer_id, n = str(b.n, 80) || fail(400, 'Vyplňte názov cviku.'), video = videoUrl(b.video), body = str(b.body, 2000), old = b.id && await one('select media_id from exercises where id=$1 and trainer_id=$2', [uuid(b.id), t]);
+      if (video === null) fail(400, 'Odkaz na video musí začínať https://');
+      if (b.id && !old) fail(404, 'Cvik sa nenašiel.');
+      if (await one('select 1 from exercises where trainer_id=$1 and lower(n)=lower($2) and id is distinct from $3', [t, n, b.id || null])) fail(409, 'Cvik s týmto názvom už máte.');
+      const im = b.photo ? image(b.photo, 1_000_000) : null;
+      await tx(async run => {
+        const m = im ? (await run('insert into media(trainer_id,type,data) values($1,$2,$3) returning id', [t, im.type, im.b]))[0].id : old?.media_id ?? null;
+        if (old) { await run('update exercises set n=$2,body=$3,video=$4,media_id=$5 where id=$1', [b.id, n, body, video, m]); if (im && old.media_id) await run('delete from media where id=$1', [old.media_id]); }
+        else await run('insert into exercises(trainer_id,n,body,video,media_id) values($1,$2,$3,$4,$5)', [t, n, body, video, m]);
+      });
+      return { ok: true };
+    });
+    a.delete('/exercises/:id', async req => { await tx(async run => { const [e] = await run('delete from exercises where id=$1 and trainer_id=$2 returning media_id', [uuid(req.params.id), req.user.trainer_id]); if (e?.media_id) await run('delete from media where id=$1', [e.media_id]); }); return { ok: true }; });
+    a.post('/challenges', async req => {
+      const b = req.body ?? {}, title = str(b.title, 100) || fail(400, 'Vyplňte názov výzvy.'), days = [30, 60, 90].includes(+b.days) ? +b.days : fail(400, 'Vyberte 30, 60 alebo 90 dní.');
+      await tx(async run => { const [h] = await run('insert into challenges(trainer_id,title,body,days) values($1,$2,$3,$4) returning id', [req.user.trainer_id, title, str(b.body, 2000), days]); await run(`insert into notes(client_id,key,t,tab) select id,$2,$3,'moti' from clients where trainer_id=$1 and ended_at is null`, [req.user.trainer_id, 'post:' + h.id, `Nová výzva na ${days} dní: ${title}`]); });
+      return { ok: true };
+    });
+    a.delete('/challenges/:id', async req => { await q('delete from challenges where id=$1 and trainer_id=$2', [uuid(req.params.id), req.user.trainer_id]); return { ok: true }; });
+    a.patch('/clients/:id/checkins/:day', async req => { const c = await mine(req), s = req.body?.settled; if (!['', 'paid', 'waived'].includes(s) || !validDay(req.params.day)) fail(400, 'Neplatná požiadavka.'); await q('update checkins set settled=$3 where client_id=$1 and day=$2', [c.id, req.params.day, s]); if (s === 'waived') await note(q, c.id, 'Tréner ti odpustil pokutu.', 'plan'); return { ok: true }; });
     a.patch('/leads/:id', async req => { const s = req.body?.status; if (!['new', 'sent', 'old', 'won'].includes(s)) fail(400, 'Neplatný stav.'); await q('update leads set status=$3,touched_at=now() where id=$1 and trainer_id=$2', [uuid(req.params.id), req.user.trainer_id, s]); return { ok: true }; });
     a.delete('/leads/:id', async req => { await q('delete from leads where id=$1 and trainer_id=$2', [uuid(req.params.id), req.user.trainer_id]); return { ok: true }; });
     a.put('/clients/:id/plan', async req => {
@@ -247,7 +293,8 @@ export async function build(opts = {}) {
       const [c] = await detail('id=$1', [req.user.client_id]); const s = c.plan.find(p => p.d === weekday(today()));
       if (s && req.user.services.plan && !c.logs[today()]?.done) await note(q, c.id, 'Dnes máš v pláne: ' + s.n, 'plan', 'den:' + today());
       c.waiting = !!c.draft; delete c.draft; delete c.ask; delete c.hold;
-      return { services: req.user.services, client: c, messages: await msgs(c.id), posts: await posts(req.user.trainer_id), notes: await q('select id,t,tab,at,read_at from notes where client_id=$1 order by id desc limit 40', [c.id]), intake: await q('select id,day,n,plan,k,p,c,f,l from intake where client_id=$1 and day>current_date-15 order by at', [c.id]), ai: aiReady() && req.user.services.ai, typing: !!(await one(`select 1 from jobs where client_id=$1 and kind='reply'`, [c.id])) };
+      return { services: req.user.services, client: c, messages: await msgs(c.id), posts: await posts(req.user.trainer_id), exercises: await lib(req.user.trainer_id), activities: await acts(req.user.trainer_id), fee: FEE,
+        challenges: await q(`select h.id,h.title,h.body,h.days,j.start,coalesce((select array_agg(day::text order by day) from ticks where challenge_id=h.id and client_id=$2),'{}') done from challenges h left join joins j on j.challenge_id=h.id and j.client_id=$2 where h.trainer_id=$1 order by h.at desc`, [req.user.trainer_id, c.id]), notes: await q('select id,t,tab,at,read_at from notes where client_id=$1 order by id desc limit 40', [c.id]), intake: await q('select id,day,n,plan,k,p,c,f,l from intake where client_id=$1 and day>current_date-15 order by at', [c.id]), ai: aiReady() && req.user.services.ai, typing: !!(await one(`select 1 from jobs where client_id=$1 and kind='reply'`, [c.id])) };
     });
     a.post('/messages', { config: { rateLimit: { max: 20, timeWindow: '1 minute' } } }, async req => {
       const t = str(req.body?.t, 2000) || fail(400, 'Napíš správu.');
@@ -306,8 +353,32 @@ export async function build(opts = {}) {
       const r = await estimate(req.user.trainer_id, t).catch(e => { console.error('Odhad jedla:', e.message); fail(503, 'Odhad sa nepodaril. Vyplň hodnoty ručne.'); });
       return r.n ? r : fail(400, 'V texte som nenašiel jedlo. Skús ho opísať inak.');
     });
-    a.post('/moves/:day', async req => { await q('insert into moves(client_id,day,n,min) values($1,$2,$3,$4)', [req.user.client_id, day(req), str(req.body?.n, 60) || fail(400, 'Vyplň aktivitu.'), Math.round(num(req.body?.min, 1, 900))]); return { ok: true }; });
+    a.post('/moves/:day', async req => { await q('insert into moves(client_id,day,n,min,kind) values($1,$2,$3,$4,$5)', [req.user.client_id, day(req), str(req.body?.n, 60) || fail(400, 'Vyplň aktivitu.'), Math.round(num(req.body?.min, 1, 900)), req.body?.care ? 'care' : 'move']); return { ok: true }; });
     a.delete('/moves/:id', async req => { await q('delete from moves where id=$1 and client_id=$2', [uuid(req.params.id), req.user.client_id]); return { ok: true }; });
+    a.put('/time', async req => tx(async run => {
+      const b = req.body ?? {}, [c] = await run('select plan from clients where id=$1 for update', [req.user.client_id]), s = c.plan.find(p => p.d === b.d) ?? fail(400, 'V tento deň nemáš tréning.');
+      s.h = hour(b.h); await run('update clients set plan=$2,rev=rev+1 where id=$1', [req.user.client_id, JSON.stringify(c.plan)]); return { ok: true };
+    }));
+    a.post('/challenges/:id', async req => {
+      const id = uuid(req.params.id), me = req.user.client_id, d = today(); if (!await one('select 1 from challenges where id=$1 and trainer_id=$2', [id, req.user.trainer_id])) fail(404, 'Výzva sa nenašla.');
+      if (req.body?.leave) await q('delete from joins where challenge_id=$1 and client_id=$2', [id, me]);
+      else if (req.body?.join) await q('insert into joins values($1,$2,$3) on conflict do nothing', [id, me, d]);
+      else if (!(await q('delete from ticks where challenge_id=$1 and client_id=$2 and day=$3 returning 1', [id, me, d])).length) await q('insert into ticks select challenge_id,client_id,$3 from joins j join challenges h on h.id=j.challenge_id where challenge_id=$1 and client_id=$2 and $3::date<start+h.days on conflict do nothing', [id, me, d]);
+      return { ok: true };
+    });
+    a.post('/checkin/agree', async req => { const ok = req.body?.ok === true; await q(ok ? 'update clients set checkin_ok=now() where id=$1 and checkin' : 'update clients set checkin_ok=null,checkin=false where id=$1', [req.user.client_id]); return { ok: true }; });
+    a.post('/checkin', async req => {
+      const b = req.body ?? {}, me = req.user.client_id, d = today(), c = await one('select plan from clients where id=$1', [me]), s = c.plan.find(p => p.d === weekday(d)) ?? fail(400, 'Dnes nemáš tréning.');
+      if (b.photo) {
+        const im = image(b.photo, 1_000_000);
+        await tx(async run => { const [m] = await run('insert into media(trainer_id,client_id,type,data) values($1,$2,$3,$4) returning id', [req.user.trainer_id, me, im.type, im.b]); await run(`insert into checkins(client_id,day,status,media_id) values($1,$2,'ok',$3) on conflict(client_id,day) do update set media_id=excluded.media_id,status=case when checkins.status='missed' then 'missed' else 'ok' end`, [me, d, m.id]); });
+      } else {
+        const reason = str(b.reason, 300) || fail(400, 'Napíš dôvod.');
+        if (await one(`select 1 from notes where client_id=$1 and key=$2`, [me, 'cas:' + d])) fail(400, 'Tréning už začal. Napíš trénerovi do chatu.');
+        await tx(async run => { const [k] = await run(`insert into checkins(client_id,day,status,reason) values($1,$2,'excused',$3) on conflict do nothing returning day`, [me, d, reason]); const [z] = await run('select id,trainer_id,ask,hold from clients where id=$1', [me]); if (k && isHealth(reason)) await escalate(run, z, reason); else if (k && !z.hold) await run('update clients set ask=$2 where id=$1', [me, `Dnes nepríde na tréning ${s.n}: ${reason}`]); });
+      }
+      return { ok: true };
+    });
     a.put('/goal', async req => { await setGoal(req.user.client_id, req.body?.goal ?? null); return { ok: true }; });
     a.post('/notes/read', async req => { await q('update notes set read_at=now() where client_id=$1 and read_at is null and id<=$2', [req.user.client_id, num(req.body?.id, 0, 9e15)]); return { ok: true }; });
     a.post('/weight', async req => { const kg = Number(req.body?.kg); if (!(kg >= 35 && kg <= 300)) fail(400, 'Skontroluj hmotnosť.'); const waist = req.body.waist ? num(req.body.waist, 40, 250) : null; await q('insert into weights(client_id,day,kg,waist) values($1,$2,$3,$4) on conflict(client_id,day) do update set kg=excluded.kg,waist=coalesce(excluded.waist,weights.waist)', [req.user.client_id, today(), kg, waist]); return { ok: true }; });

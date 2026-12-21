@@ -1,11 +1,12 @@
 import { migrate, pool, q } from './db.js';
 import { build, ensureAdmin } from './app.js';
 import { startWorker, aiReady } from './ai.js';
+import { startSched } from './sched.js';
 await migrate();
 const { ADMIN_EMAIL, ADMIN_PASSWORD } = process.env;
 if ((ADMIN_EMAIL || ADMIN_PASSWORD) && !await ensureAdmin(ADMIN_EMAIL, ADMIN_PASSWORD)) console.error('Správca sa nevytvoril: skontrolujte ADMIN_EMAIL a ADMIN_PASSWORD (aspoň 10 znakov).');
-const app = await build({ logger: { level: 'warn' } }), stop = startWorker();
+const app = await build({ logger: { level: 'warn' } }), stop = startWorker(), stop2 = startSched();
 setInterval(() => q('delete from sessions where expires<now()').catch(() => {}), 36e5).unref();
 await app.listen({ port: Number(process.env.PORT || 3000), host: '0.0.0.0' });
 console.log(`AI tréner beží na porte ${process.env.PORT || 3000}. AI: ${aiReady() ? 'pripojená' : 'nepripojená'}`);
-for (const s of ['SIGTERM', 'SIGINT']) process.on(s, async () => { stop(); await app.close(); await pool.end(); process.exit(0); });
+for (const s of ['SIGTERM', 'SIGINT']) process.on(s, async () => { stop(); stop2(); await app.close(); await pool.end(); process.exit(0); });

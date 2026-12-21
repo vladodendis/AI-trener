@@ -6,7 +6,7 @@ let answer, seen = [];
 const stub = http.createServer((req, res) => { let b = ''; req.on('data', d => b += d); req.on('end', () => { const j = JSON.parse(b); seen.push(j); const a = answer(j); res.writeHead(a.status ?? 200, { 'content-type': 'application/json' }); res.end(JSON.stringify(a.status ? { type: 'error', error: { type: 'api_error', message: 'x' } } : { id: 'm', type: 'message', role: 'assistant', model: j.model, stop_reason: 'end_turn', usage: { input_tokens: 10, output_tokens: 5 }, content: [{ type: 'text', text: JSON.stringify(a) }] })); }); });
 await new Promise(r => stub.listen(0, r));
 Object.assign(process.env, { ANTHROPIC_API_KEY: 'test', ANTHROPIC_BASE_URL: `http://localhost:${stub.address().port}`, LOGIN_RATE: '1000' });
-const { q, one, pool, migrate } = await import('../src/db.js'), { build, ensureAdmin } = await import('../src/app.js'), { work } = await import('../src/ai.js'), { today, weekday, isHealth } = await import('../src/domain.js');
+const { q, one, pool, migrate } = await import('../src/db.js'), { build, ensureAdmin } = await import('../src/app.js'), { work } = await import('../src/ai.js'), { tick } = await import('../src/sched.js'), { today, weekday, isHealth } = await import('../src/domain.js');
 const meals = [{ n: 'Raňajky', t: 'Kaša 70 g', k: 400, p: 20, c: 60, f: 9, l: 8 }], PLAN = { plan: [{ d: weekday(today()), n: 'Drep', km: 0, min: 50, ex: [{ n: 'Drep', s: 2, r: 5, w: 60 }] }], food: { t: meals, v: meals } };
 const Q = { goal: 'sila', exp: 'Začiatočník', days: 1, age: 30, h: 180, kg: 80, diet: '', health: '' };
 let app;
@@ -43,7 +43,7 @@ test('tréner nevidí ani nezmení klienta iného trénera', async () => {
   assert.equal((await cl('GET', '/api/trainer/state')).code, 403); assert.equal((await tA('GET', '/api/admin/trainers')).code, 403); assert.equal((await anon('GET', '/api/client/state')).code, 401);
 });
 test('zdravotné obmedzenie čaká na schválenie trénera', async () => {
-  const { c } = await join(tA, 'z@k.sk', { health: 'koleno' }); await drain();
+  const { c } = await join(tA, 'z@k.sk', { pain: 'koleno' }); await drain();
   let s = (await c('GET', '/api/client/state')).body.client; assert.equal(s.plan.length, 0); assert.equal(s.waiting, true); assert.ok(!('draft' in s));
   const k = (await tA('GET', '/api/trainer/state')).body.clients.find(x => x.draft);
   assert.equal((await tA('POST', `/api/trainer/clients/${k.id}/draft`, { ok: true, rev: k.rev - 1 })).code, 409);
@@ -75,6 +75,29 @@ test('jedlo, cieľ, pohyb, motivácia a upozornenia', async () => {
   await tB('DELETE', '/api/trainer/posts/' + s.posts[0].id); assert.equal((await st()).posts.length, 1); assert.equal((await tB('GET', '/api/trainer/state')).body.posts.length, 0);
   await cl('POST', '/api/client/moves/' + d, { n: 'Chôdza', min: 30 }); assert.equal((await st()).client.moves[0].min, 30);
   const other = as((await join(tA, 'o@k.sk')).r.cookie); await other('DELETE', '/api/client/intake/' + s.intake[0].id); assert.equal((await st()).intake.length, 2);
+});
+test('cviky, výzvy, aktivity a cenník', async () => {
+  const png = 'data:image/png;base64,' + Buffer.from([0x89, 0x50, 0x4e, 0x47, 1]).toString('base64'), st = async c => (await c('GET', '/api/client/state')).body;
+  assert.equal((await tA('POST', '/api/trainer/exercises', { n: 'Drep', body: 'Chrbát rovno', photo: png })).code, 200); assert.equal((await tA('POST', '/api/trainer/exercises', { n: 'drep' })).code, 409);
+  const s = await st(cl), m = s.exercises[0].media_id; assert.equal((await cl('GET', '/api/media/' + m)).code, 200); assert.equal((await tB('GET', '/api/media/' + m)).code, 404); assert.equal((await anon('GET', '/api/media/' + m)).code, 401);
+  assert.equal((await tA('POST', '/api/trainer/challenges', { title: 'Voda', days: 45 })).code, 400); await tA('POST', '/api/trainer/challenges', { title: 'Voda', days: 30 });
+  let h = (await st(cl)).challenges[0]; await cl('POST', '/api/client/challenges/' + h.id, {}); assert.equal((await st(cl)).challenges[0].done.length, 0);
+  await cl('POST', '/api/client/challenges/' + h.id, { join: true }); await cl('POST', '/api/client/challenges/' + h.id, {}); h = (await st(cl)).challenges[0]; assert.deepEqual(h.done, [today()]); assert.equal((await tA('GET', '/api/trainer/state')).body.challenges[0].members[0].n, 1);
+  assert.equal(s.activities.length, 4); await cl('POST', '/api/client/moves/' + today(), { n: 'Sauna', min: 15, care: true }); assert.equal((await st(cl)).client.moves.at(-1).kind === 'care' || (await st(cl)).client.moves.some(x => x.kind === 'care'), true);
+  const r = await admin('POST', '/api/admin/trainers', { slug: 'gama', name: 'G', billing: 'share', share_pct: 15, fee_eur: 50 }); assert.equal(r.code, 200); assert.equal((await admin('GET', '/api/admin/trainers')).body.trainers.find(x => x.slug === 'gama').share_pct, 15);
+});
+test('potvrdenie tréningu: súhlas, pokuta, odpustenie, zranenie', async () => {
+  answer = () => PLAN; const j = await join(tA, 'c@k.sk', { reason: 'Chcem sa cítiť lepšie', intol: 'laktóza', ill: 'nie' }), c = j.c; await drain();
+  const T = async () => (await tA('GET', '/api/trainer/state')).body.clients.at(-1), k = (await T()).id; assert.equal((await T()).q.health, ''); assert.match((await T()).q.diet, /laktóza/); assert.match(JSON.stringify(seen.at(-1)), /cítiť lepšie/);
+  await tA('PATCH', '/api/trainer/clients/' + k, { checkin: true }); await c('PUT', '/api/client/time', { d: weekday(today()), h: '00:00' });
+  await tick(); await q(`update notes set at=now()-interval '61 minutes' where client_id=$1`, [k]); await tick(); assert.equal((await T()).checkins.length, 0, 'bez súhlasu klienta sa pokuta neráta');
+  await c('POST', '/api/client/checkin/agree', { ok: true }); await q(`update clients set checkin_ok=now()-interval '2 hours',hold=true where id=$1`, [k]); await tick(); assert.equal((await T()).checkins.length, 0, 'pri zranení bez pokuty');
+  await q('update clients set hold=false where id=$1', [k]); await tick(); await tick(); let x = (await T()).checkins; assert.equal(x.length, 1); assert.equal(x[0].status, 'missed'); assert.equal(x[0].fee, 10);
+  assert.equal((await c('POST', '/api/client/checkin', { reason: 'neskoro' })).code, 400); assert.equal((await tB('PATCH', `/api/trainer/clients/${k}/checkins/${today()}`, { settled: 'waived' })).code, 404);
+  await tA('PATCH', `/api/trainer/clients/${k}/checkins/${today()}`, { settled: 'waived' }); assert.equal((await T()).checkins[0].settled, 'waived');
+  await q('delete from checkins where client_id=$1', [k]); const jpg = 'data:image/jpeg;base64,' + Buffer.from([0xff, 0xd8, 1]).toString('base64'); await c('POST', '/api/client/checkin', { photo: jpg }); await tick(); x = (await T()).checkins; assert.equal(x[0].status, 'ok');
+  assert.equal((await tA('GET', '/api/media/' + x[0].media_id)).code, 200); assert.equal((await cl('GET', '/api/media/' + x[0].media_id)).code, 404, 'iný klient fotku nevidí');
+  assert.equal((await c('POST', '/api/push', { endpoint: 'https://127.0.0.1/x', keys: {} })).code, 400); assert.ok((await c('GET', '/api/push')).body.key);
 });
 test('výpadok AI upozorní trénera', async () => {
   answer = () => ({ status: 400 }); await cl('POST', '/api/client/messages', { t: 'Ahoj' });

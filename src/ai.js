@@ -1,6 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { q, one, tx } from './db.js';
-import { GOALS, DAYS, cleanPlan, cleanFood, macros, str, isHealth, today, weekday } from './domain.js';
+import { GOALS, DAYS, cleanPlan, cleanFood, macros, str, MORE_Q, isHealth, today, weekday } from './domain.js';
 
 const MODEL = process.env.AI_MODEL || 'claude-opus-5-6';
 const LIMIT = Number(process.env.AI_MONTHLY_LIMIT || 3000); // volaní na trénera za mesiac
@@ -25,7 +25,7 @@ async function ask(trainerId, kind, effort, system, content, schema) {
   return JSON.parse(r.content.filter(b => b.type === 'text').map(b => b.text).join(''));
 }
 // Meno ani e-mail klienta sa do AI neposielajú.
-const profile = c => `Cieľ: ${GOALS[c.q.goal]}. Skúsenosti: ${c.q.exp}. Vek ${c.q.age}, výška ${c.q.h} cm, hmotnosť ${c.kg ?? c.q.kg} kg. Tréningov týždenne: ${c.q.days}. Strava: ${c.q.diet || 'bez obmedzení'}. Zdravie: ${c.q.health || 'bez obmedzení'}.`;
+const profile = c => `Cieľ: ${GOALS[c.q.goal]}. Skúsenosti: ${c.q.exp}. Vek ${c.q.age}, výška ${c.q.h} cm, hmotnosť ${c.kg ?? c.q.kg} kg. Tréningov týždenne: ${c.q.days}. Strava: ${c.q.diet || 'bez obmedzení'}. Zdravie: ${c.q.health || 'bez obmedzení'}.${MORE_Q.filter(([k]) => c.q.more?.[k]).map(([k, l]) => ` ${l}: ${c.q.more[k]}.`).join('')}`;
 const trainer = c => `Zásady trénera:\n${c.rules || 'žiadne'}\n\nVzory trénera:\n${c.samples || 'žiadne'}`;
 
 const load = id => one(`select c.*,t.rules,t.samples,t.services,t.active,(select kg from weights where client_id=c.id order by day desc limit 1) kg
@@ -34,6 +34,7 @@ const load = id => one(`select c.*,t.rules,t.samples,t.services,t.active,(select
 async function doPlan(job) {
   const c = await load(job.client_id);
   if (!c || !c.active || c.ended_at || !c.services.ai) return;
+  const lib = (await q('select n from exercises where trainer_id=$1 order by n limit 200', [c.trainer_id])).map(e => e.n);
   const logs = await q('select day,data from logs where client_id=$1 order by day desc limit 12', [c.id]);
   const r = await ask(c.trainer_id, 'plan', 'medium',
     `Si asistent fitnes trénera. Pripravuješ týždenný tréningový plán a jedálniček po slovensky.
@@ -43,8 +44,8 @@ Jedálniček má 4 jedlá na tréningový deň (t) a 4 na voľný deň (v), s gr
 Polia: d je deň od 0 (pondelok) po 6 (nedeľa), n názov do 25 znakov, s série, r opakovania, w kilogramy (0 je vlastná váha), k kcal, p bielkoviny, c sacharidy, f tuky, l vláknina v gramoch. Kalórie musia sedieť s makrami.
 
 ${trainer(c)}`,
-    `Klient: ${profile(c)}\nDoterajší plán: ${JSON.stringify(c.plan)}\nPosledné zápisy: ${JSON.stringify(logs.map(l => ({ den: l.day, hotovo: !!l.data.done, pocit: l.data.feel, vahy: l.data.w })))}\n${job.note ? 'Pokyn trénera: ' + job.note : ''}`, PLAN);
-  const plan = cleanPlan(r.plan), food = cleanFood(r.food);
+    `Klient: ${profile(c)}\n${lib.length ? 'Ak sa hodia, použi presne tieto názvy cvikov, tréner má k nim video alebo popis: ' + lib.join(', ') + '\n' : ''}Doterajší plán: ${JSON.stringify(c.plan)}\nPosledné zápisy: ${JSON.stringify(logs.map(l => ({ den: l.day, hotovo: !!l.data.done, pocit: l.data.feel, vahy: l.data.w })))}\n${job.note ? 'Pokyn trénera: ' + job.note : ''}`, PLAN);
+  const plan = cleanPlan(r.plan).map(s => ({ ...s, h: c.plan.find(o => o.d === s.d)?.h ?? '' })), food = cleanFood(r.food);
   if (!plan.length || !food.t.length || !food.v.length) throw new Error('AI vrátila neúplný plán');
   await tx(async run => {
     const [n] = await run('select ai,q from clients where id=$1 for update', [c.id]);
