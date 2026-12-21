@@ -1,0 +1,12 @@
+{
+	on_demand_tls {
+		ask http://app:3000/domain-ok
+	}
+}
+https:// {
+	tls {
+		on_demand
+	}
+	encode gzip
+	reverse_proxy app:3000
+}
