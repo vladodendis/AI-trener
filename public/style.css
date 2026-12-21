@@ -89,3 +89,5 @@ body:has(.kl) #toast{bottom:88px}
 .ckr{display:grid;grid-template-columns:64px minmax(0,1fr) auto;gap:12px;align-items:center;border-top:1px solid var(--line);padding:12px 0}.ckr img{width:64px;height:64px;object-fit:cover;border-radius:10px;display:block}
 @media(max-width:620px){.ckr .row{grid-column:1/-1}}dialog{max-height:calc(100dvh - 32px);overflow:auto}
 #toast{width:max-content}#toast button{flex:none}
+/* iPhone pri písme pod 16 px po ťuknutí do poľa priblíži celú stránku */
+@media(pointer:coarse){input,select,textarea{font-size:16px!important}}
