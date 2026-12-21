@@ -8,7 +8,13 @@ Webová aplikácia pre fitnes trénerov. Každý tréner má vlastnú zónu so s
 | `/t/<adresa>` | verejná stránka trénera s balíkmi a formulárom |
 | `/t/<adresa>/app` | prihlásenie, zóna trénera a aplikácia klienta |
 
-## Nasadenie
+## Najrýchlejšie: Render, bez príkazov
+
+[Spustiť na Renderi](https://render.com/deploy?repo=https://github.com/vladodendis/ai-trener). Vyplníte e-mail a heslo správcu (aspoň 10 znakov), zvyšok nastaví `render.yaml`. Potom otvorte pridelenú adresu s `/admin`.
+
+Bezplatná verzia je na skúšanie: po 15 minútach bez návštevy zaspí a databáza po 30 dňoch vyprší. AI pripojíte v nastaveniach služby premennou `ANTHROPIC_API_KEY`. Pri vlastnej doméne nastavte `PUBLIC_URL`. Vlastné domény trénerov treba na Renderi pridať aj v nastaveniach služby.
+
+## Nasadenie na vlastný server
 
 Potrebujete server s Dockerom a doménu, ktorej DNS záznam A smeruje na server.
 

@@ -1,7 +1,9 @@
 import { migrate, pool, q } from './db.js';
-import { build } from './app.js';
+import { build, ensureAdmin } from './app.js';
 import { startWorker, aiReady } from './ai.js';
 await migrate();
+const { ADMIN_EMAIL, ADMIN_PASSWORD } = process.env;
+if ((ADMIN_EMAIL || ADMIN_PASSWORD) && !await ensureAdmin(ADMIN_EMAIL, ADMIN_PASSWORD)) console.error('Správca sa nevytvoril: skontrolujte ADMIN_EMAIL a ADMIN_PASSWORD (aspoň 10 znakov).');
 const app = await build({ logger: { level: 'warn' } }), stop = startWorker();
 setInterval(() => q('delete from sessions where expires<now()').catch(() => {}), 36e5).unref();
 await app.listen({ port: Number(process.env.PORT || 3000), host: '0.0.0.0' });

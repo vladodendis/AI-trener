@@ -1,0 +1,28 @@
+# Spustenie na render.com klikaním: https://render.com/deploy?repo=https://github.com/vladodendis/ai-trener
+databases:
+  - name: ai-trener-db
+    plan: free # po 30 dňoch vyprší, pre skutočných klientov prejdite na platenú
+    region: frankfurt
+    postgresMajorVersion: "16"
+    ipAllowList: [] # databáza nie je dostupná z internetu
+services:
+  - type: web
+    name: ai-trener
+    runtime: node
+    plan: free # po 15 minútach bez návštevy zaspí, vtedy nebežia ani úlohy AI
+    region: frankfurt
+    branch: main
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: DATABASE_URL
+        fromDatabase: { name: ai-trener-db, property: connectionString }
+      - key: TRUST_PROXY
+        value: "1"
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false

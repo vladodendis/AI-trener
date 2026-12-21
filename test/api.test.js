@@ -6,7 +6,7 @@ let answer, seen = [];
 const stub = http.createServer((req, res) => { let b = ''; req.on('data', d => b += d); req.on('end', () => { const j = JSON.parse(b); seen.push(j); const a = answer(j); res.writeHead(a.status ?? 200, { 'content-type': 'application/json' }); res.end(JSON.stringify(a.status ? { type: 'error', error: { type: 'api_error', message: 'x' } } : { id: 'm', type: 'message', role: 'assistant', model: j.model, stop_reason: 'end_turn', usage: { input_tokens: 10, output_tokens: 5 }, content: [{ type: 'text', text: JSON.stringify(a) }] })); }); });
 await new Promise(r => stub.listen(0, r));
 Object.assign(process.env, { ANTHROPIC_API_KEY: 'test', ANTHROPIC_BASE_URL: `http://localhost:${stub.address().port}`, LOGIN_RATE: '1000' });
-const { q, one, pool, migrate } = await import('../src/db.js'), { build, hashPass } = await import('../src/app.js'), { work } = await import('../src/ai.js'), { today, weekday, isHealth } = await import('../src/domain.js');
+const { q, one, pool, migrate } = await import('../src/db.js'), { build, ensureAdmin } = await import('../src/app.js'), { work } = await import('../src/ai.js'), { today, weekday, isHealth } = await import('../src/domain.js');
 const meals = [{ n: 'Raňajky', t: 'Kaša 70 g', k: 400, p: 20, c: 60, f: 9, l: 8 }], PLAN = { plan: [{ d: weekday(today()), n: 'Drep', km: 0, min: 50, ex: [{ n: 'Drep', s: 2, r: 5, w: 60 }] }], food: { t: meals, v: meals } };
 const Q = { goal: 'sila', exp: 'Začiatočník', days: 1, age: 30, h: 180, kg: 80, diet: '', health: '' };
 let app;
@@ -16,7 +16,8 @@ const drain = async () => { while (await work()); };
 let admin, tA, tB, cl;
 before(async () => {
   await q('drop schema public cascade'); await q('create schema public'); await migrate(); await migrate(); app = await build();
-  await q(`insert into users(role,email,pass) values('admin','a@a.sk',$1)`, [await hashPass('heslo-admin-1')]);
+  assert.equal((await anon('POST', '/api/login', { admin: true, email: 'a@a.sk', password: 'x' })).code, 409); assert.equal(await ensureAdmin('a@a.sk', 'kratke'), false);
+  await ensureAdmin('a@a.sk', 'stare-heslo-1'); await ensureAdmin(' A@a.sk ', 'heslo-admin-1'); await ensureAdmin('a@a.sk', 'heslo-admin-1'); assert.equal((await q(`select 1 from users where role='admin'`)).length, 1);
   admin = as((await anon('POST', '/api/login', { admin: true, email: 'A@a.sk', password: 'heslo-admin-1' })).cookie);
   const mk = async slug => { const r = await admin('POST', '/api/admin/trainers', { slug, name: slug, services: { plan: true, food: true, chat: true, ai: true, sale: true } }); return as((await anon('POST', '/api/link/' + tok(r.body.link), { email: slug + '@t.sk', password: 'heslo-trener-1' })).cookie); };
   tA = await mk('alfa'); tB = await mk('beta'); answer = () => PLAN;

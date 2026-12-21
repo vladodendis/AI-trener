@@ -11,6 +11,15 @@ import { enqueue, note, estimate, escalate, aiReady } from './ai.js';
 
 const sc = promisify(scrypt), sha = t => createHash('sha256').update(String(t)).digest('hex'), token = () => randomBytes(32).toString('base64url');
 export const hashPass = async p => { const s = randomBytes(16); return s.toString('hex') + ':' + (await sc(p, s, 64)).toString('hex'); };
+// Účet správcu z ADMIN_EMAIL a ADMIN_PASSWORD. Pri zmene hesla v nastaveniach servera sa zmení aj tu.
+export async function ensureAdmin(e, p) {
+  e = String(e ?? '').trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e) || !p || p.length < 10 || p.length > 200) return false;
+  const u = await one(`select id,pass from users where role='admin' and email=$1`, [e]);
+  if (!u) await q(`insert into users(role,email,pass) values('admin',$1,$2)`, [e, await hashPass(p)]);
+  else if (!(await checkPass(p, u.pass))) { await q('update users set pass=$2 where id=$1', [u.id, await hashPass(p)]); await q('delete from sessions where user_id=$1', [u.id]); }
+  return true;
+}
 const DUMMY = await hashPass(token());
 const checkPass = async (p, h) => { const [s, k] = h.split(':'); return timingSafeEqual(await sc(p, Buffer.from(s, 'hex'), 64), Buffer.from(k, 'hex')); };
 const fail = (code, msg) => { throw Object.assign(new Error(msg), { statusCode: code, expose: true }); };
@@ -22,7 +31,7 @@ const PUB = `id,slug,name,color,logo_rev,(logo is not null) has_logo,active,serv
 const pubBrand = t => ({ slug: t.slug, name: t.name, color: t.color, logo: t.has_logo ? `/brand/${t.slug}/logo?v=${t.logo_rev}` : '' });
 
 export async function build(opts = {}) {
-  const base = (process.env.PUBLIC_URL || 'http://localhost:3000').replace(/\/$/, ''), secure = base.startsWith('https:');
+  const base = (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || 'http://localhost:3000').replace(/\/$/, ''), secure = base.startsWith('https:');
   const app = Fastify({ logger: opts.logger ?? false, trustProxy: process.env.TRUST_PROXY === '1', bodyLimit: 1_500_000 });
   app.removeContentTypeParser('text/plain'); // prijímame iba JSON, cudzí formulár tak nič neodošle
   await app.register(cookie);
@@ -93,6 +102,7 @@ export async function build(opts = {}) {
   app.post('/api/login', strict, async (req, rep) => {
     const b = req.body ?? {}, email = mail(b.email), t = b.admin ? null : b.slug ? await bySlug(b.slug) : await byHost(req);
     const u = b.admin ? await one(`select * from users where role='admin' and email=$1`, [email]) : t && await one('select * from users where trainer_id=$1 and email=$2', [t.id, email]);
+    if (b.admin && !u && !await one(`select 1 from users where role='admin'`)) fail(409, 'Správca ešte nie je vytvorený. Na serveri nastavte ADMIN_EMAIL a ADMIN_PASSWORD (aspoň 10 znakov) a appku reštartujte.');
     if (!(await checkPass(String(b.password ?? '').slice(0, 200), u?.pass ?? DUMMY)) || !u) fail(401, 'E-mail alebo heslo nesedí.');
     await signIn(rep, u.id); return { ok: true };
   });
